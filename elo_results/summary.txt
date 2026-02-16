@@ -1,0 +1,19 @@
+=============================================
+ PureC vs Stockfish Elo Gauntlet
+ TC: 10+0.1 | Rounds: 200 | Mon Feb 16 14:44:34 CET 2026
+=============================================
+
+SF_Elo        Win   Loss   Draw  Total  Score%  
+---------------------------------------------
+1800          151     47      2    200   76.0%
+2000          116     80      4    200   59.0%
+2200          103     87     10    200   54.0%
+
+=============================================
+ Results saved in ./elo_results/
+ PGN files: ./elo_results/purec_vs_sf*.pgn
+
+ To estimate Elo with ordo:
+   cat ./elo_results/purec_vs_sf*.pgn > all.pgn
+   ordo -p all.pgn -a 2000 -A 'SF_2000=2000'
+=============================================
