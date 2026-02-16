@@ -119,12 +119,13 @@ for ELO in "${ELOS[@]}"; do
         2>&1 | tee "$LOG"
 
     # Parse results from the last line of cutechess output
-    # Format: "Score of PureC vs SF_XXXX: W - L - D  [pct] N"
+    # Format: "Score of PureC vs SF_XXXX: 190 - 8 - 2  [0.955] 200"
+    #          $1    $2 $3     $4 $5        $6  $7 $8 $9 $10
     RESULT_LINE=$(grep "^Score of" "$LOG" | tail -1)
     if [ -n "$RESULT_LINE" ]; then
-        W=$(echo "$RESULT_LINE" | awk '{print $7}')
-        L=$(echo "$RESULT_LINE" | awk '{print $9}')
-        D=$(echo "$RESULT_LINE" | awk '{print $11}')
+        W=$(echo "$RESULT_LINE" | awk '{print $6}')
+        L=$(echo "$RESULT_LINE" | awk '{print $8}')
+        D=$(echo "$RESULT_LINE" | awk '{print $10}')
         TOTAL=$((W + L + D))
         if [ "$TOTAL" -gt 0 ]; then
             # Score percentage (wins + draws/2) / total * 100
