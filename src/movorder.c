@@ -11,7 +11,7 @@ void search_data_age_history(SearchData *sd) {
                 sd->history[c][f][t] /= 2;
 }
 
-void score_moves(const Board *b, MoveList *ml, Move tt_move, const SearchData *sd, int ply) {
+void score_moves(const Board *b, MoveList *ml, Move tt_move, const SearchData *sd, int ply, Move prev_move) {
     for (int i = 0; i < ml->count; i++) {
         Move m = ml->moves[i];
 
@@ -21,15 +21,14 @@ void score_moves(const Board *b, MoveList *ml, Move tt_move, const SearchData *s
         }
 
         if (move_is_capture(m) || move_is_ep(m)) {
-            int victim, attacker;
-            if (move_is_ep(m)) {
-                victim = PAWN;
-                attacker = PAWN;
+            int see_val = see(b, m);
+            if (see_val >= 0) {
+                /* Winning/equal captures: above killers */
+                ml->scores[i] = 1000000 + see_val;
             } else {
-                victim = piece_type_of(b->mailbox[move_to(m)]);
-                attacker = piece_type_of(b->mailbox[move_from(m)]);
+                /* Losing captures: below history */
+                ml->scores[i] = -1000000 + see_val;
             }
-            ml->scores[i] = 1000000 + MVV_LVA[victim][attacker];
         } else if (move_is_promotion(m)) {
             ml->scores[i] = 1000000 + (move_promo_piece_type(m) == QUEEN ? 100 : -100);
         } else {
@@ -38,6 +37,16 @@ void score_moves(const Board *b, MoveList *ml, Move tt_move, const SearchData *s
                 ml->scores[i] = 900000;
             } else if (ply < MAX_PLY && m == sd->killers[ply][1]) {
                 ml->scores[i] = 800000;
+            } else if (prev_move != MOVE_NONE) {
+                /* Counter-move heuristic */
+                int prev_to = move_to(prev_move);
+                int prev_piece = b->mailbox[prev_to];
+                if (prev_piece != NO_PIECE && prev_piece < 12 &&
+                    sd->counter_moves[prev_piece][prev_to] == m) {
+                    ml->scores[i] = 700000;
+                } else {
+                    ml->scores[i] = sd->history[b->side][move_from(m)][move_to(m)];
+                }
             } else {
                 /* History heuristic */
                 ml->scores[i] = sd->history[b->side][move_from(m)][move_to(m)];

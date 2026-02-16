@@ -1,6 +1,7 @@
 #include "search.h"
 #include "evaluate.h"
 #include "movegen.h"
+#include "see.h"
 #include <math.h>
 
 static const int ASPIRATION_WINDOW = 25;
@@ -85,7 +86,7 @@ static int qsearch(SearchInfo *si, int alpha, int beta) {
 
     MoveList ml;
     generate_captures(b, &ml);
-    score_moves(b, &ml, MOVE_NONE, &si->sd, b->ply);
+    score_moves(b, &ml, MOVE_NONE, &si->sd, b->ply, MOVE_NONE);
 
     for (int i = 0; i < ml.count; i++) {
         pick_move(&ml, i);
@@ -93,15 +94,17 @@ static int qsearch(SearchInfo *si, int alpha, int beta) {
 
         if (!is_move_legal(b, m)) continue;
 
+        /* SEE pruning: skip captures with SEE < 0 */
+        if (!move_is_promotion(m) && !see_ge(b, m, 0)) continue;
+
         /* Delta pruning: skip if capture can't raise alpha */
         if (!move_is_promotion(m)) {
-            int see_val = 0;
             int captured = b->mailbox[move_to(m)];
             if (captured != NO_PIECE) {
                 static const int piece_vals[] = { 100, 320, 330, 500, 900, 0 };
-                see_val = piece_vals[piece_type_of(captured)];
+                int cap_val = piece_vals[piece_type_of(captured)];
+                if (stand_pat + cap_val + 200 < alpha) continue;
             }
-            if (stand_pat + see_val + 200 < alpha) continue;
         }
 
         board_make_move(b, m);
@@ -137,7 +140,7 @@ static void init_lmr(void) {
 }
 
 /* PVS search */
-static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) {
+static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null, Move skip_move) {
     Board *b = si->board;
     bool pv_node = (beta - alpha > 1);
     bool in_check = board_in_check(b);
@@ -169,25 +172,35 @@ static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) 
     TTEntry *tte = tt_probe(si->tt, b->hash, &tt_hit);
     Move tt_move = MOVE_NONE;
     int tt_score = VALUE_NONE;
+    int tt_depth = 0;
 
-    if (tt_hit) {
+    if (tt_hit && skip_move == MOVE_NONE) {
         tt_move = tte->best_move;
         tt_score = tt_score_from_tt(tte->score, b->ply);
+        tt_depth = tte->depth;
         if (!pv_node && tte->depth >= depth) {
             if (tte->flag == TT_EXACT) return tt_score;
             if (tte->flag == TT_ALPHA && tt_score <= alpha) return alpha;
             if (tte->flag == TT_BETA && tt_score >= beta) return beta;
         }
+    } else if (tt_hit) {
+        /* During singular search, still get the TT data for eval */
+        tt_depth = tte->depth;
     }
 
     int static_eval = tt_hit ? tte->static_eval : evaluate(b);
 
+    /* IIR (Internal Iterative Reductions) */
+    if (depth >= 4 && tt_move == MOVE_NONE && skip_move == MOVE_NONE) {
+        depth--;
+    }
+
     /* Null-move pruning */
-    if (do_null && !pv_node && !in_check && depth >= 3 &&
+    if (do_null && !pv_node && !in_check && depth >= 3 && skip_move == MOVE_NONE &&
         has_non_pawn_material(b, b->side) && static_eval >= beta) {
         int R = 3 + depth / 6;
         board_make_null_move(b);
-        int score = -search(si, -beta, -beta + 1, depth - R - 1, false);
+        int score = -search(si, -beta, -beta + 1, depth - R - 1, false, MOVE_NONE);
         board_unmake_null_move(b);
         if (si->stopped) return 0;
         if (score >= beta) {
@@ -197,13 +210,27 @@ static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) 
     }
 
     /* Reverse futility pruning */
-    if (!pv_node && !in_check && depth <= 6 && static_eval - 80 * depth >= beta) {
+    if (!pv_node && !in_check && depth <= 6 && skip_move == MOVE_NONE &&
+        static_eval - 80 * depth >= beta) {
         return static_eval;
+    }
+
+    /* Razoring */
+    if (!pv_node && !in_check && depth <= 3 && skip_move == MOVE_NONE &&
+        static_eval + 300 + 200 * depth <= alpha) {
+        int razor_score = qsearch(si, alpha, beta);
+        if (razor_score <= alpha) return razor_score;
+    }
+
+    /* Get previous move for counter-move heuristic */
+    Move prev_move = MOVE_NONE;
+    if (b->game_ply > 0) {
+        prev_move = b->history[b->game_ply - 1].move;
     }
 
     MoveList ml;
     generate_moves(b, &ml);
-    score_moves(b, &ml, tt_move, &si->sd, b->ply);
+    score_moves(b, &ml, tt_move, &si->sd, b->ply, prev_move);
 
     Move best_move = MOVE_NONE;
     int best_score = -VALUE_INFINITE;
@@ -214,6 +241,9 @@ static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) 
     for (int i = 0; i < ml.count; i++) {
         pick_move(&ml, i);
         Move m = ml.moves[i];
+
+        /* Skip the excluded move (for singular extension search) */
+        if (m == skip_move) continue;
 
         if (!is_move_legal(b, m)) continue;
 
@@ -226,12 +256,36 @@ static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) 
             continue;
         }
 
+        /* Forward futility pruning for quiet moves */
+        if (!pv_node && !in_check && depth <= 8 && is_quiet && moves_searched > 0 &&
+            static_eval + 100 * depth <= alpha) {
+            continue;
+        }
+
+        /* SEE pruning for captures at low depth in non-PV nodes */
+        if (!pv_node && !in_check && depth <= 6 && is_capture && moves_searched > 0 &&
+            !see_ge(b, m, -20 * depth * depth)) {
+            continue;
+        }
+
+        /* Singular extensions */
+        int extension = 0;
+        if (depth >= 8 && m == tt_move && skip_move == MOVE_NONE &&
+            !root && tt_depth >= depth - 3 &&
+            tt_score != VALUE_NONE && (tte->flag == TT_BETA || tte->flag == TT_EXACT)) {
+            int s_beta = tt_score - 2 * depth;
+            int s_score = search(si, s_beta - 1, s_beta, depth / 2, false, m);
+            if (s_score < s_beta) {
+                extension = 1;
+            }
+        }
+
         board_make_move(b, m);
         int score;
 
         if (moves_searched == 0) {
             /* First move: full window search */
-            score = -search(si, -beta, -alpha, depth - 1, true);
+            score = -search(si, -beta, -alpha, depth - 1 + extension, true, MOVE_NONE);
         } else {
             int reduction = 0;
 
@@ -244,17 +298,28 @@ static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) 
                 if (reduction > depth - 2) reduction = depth - 2;
             }
 
+            /* Reduce losing captures by 1 */
+            if (depth >= 3 && is_capture && moves_searched >= 3) {
+                board_unmake_move(b);
+                bool losing = !see_ge(b, m, 0);
+                board_make_move(b, m);
+                if (losing) {
+                    reduction += 1;
+                    if (reduction > depth - 2) reduction = depth - 2;
+                }
+            }
+
             /* PVS: null window search */
-            score = -search(si, -alpha - 1, -alpha, depth - 1 - reduction, true);
+            score = -search(si, -alpha - 1, -alpha, depth - 1 - reduction + extension, true, MOVE_NONE);
 
             /* Re-search if reduced search failed high */
             if (reduction > 0 && score > alpha) {
-                score = -search(si, -alpha - 1, -alpha, depth - 1, true);
+                score = -search(si, -alpha - 1, -alpha, depth - 1 + extension, true, MOVE_NONE);
             }
 
             /* Full re-search for PV nodes */
             if (score > alpha && score < beta) {
-                score = -search(si, -beta, -alpha, depth - 1, true);
+                score = -search(si, -beta, -alpha, depth - 1 + extension, true, MOVE_NONE);
             }
         }
 
@@ -290,6 +355,15 @@ static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) 
                         for (int q = 0; q < quiets_count - 1; q++) {
                             history_penalty(&si->sd, b->side, quiets_tried[q], depth);
                         }
+
+                        /* Update counter-move table */
+                        if (prev_move != MOVE_NONE) {
+                            int prev_to = move_to(prev_move);
+                            int prev_piece = b->mailbox[prev_to];
+                            if (prev_piece != NO_PIECE && prev_piece < 12) {
+                                si->sd.counter_moves[prev_piece][prev_to] = m;
+                            }
+                        }
                     }
 
                     tt_store(si->tt, b->hash, best_score, static_eval, best_move, depth, TT_BETA, b->ply);
@@ -303,18 +377,20 @@ static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) 
 
     /* No legal moves: checkmate or stalemate */
     if (moves_searched == 0) {
+        if (skip_move != MOVE_NONE) return alpha; /* singular search: no other moves */
         return in_check ? -VALUE_MATE + b->ply : 0;
     }
 
     /* Store in TT */
-    int tt_flag = (best_score > alpha - 1 && best_move != MOVE_NONE) ? TT_EXACT : TT_ALPHA;
-    /* Correct: if we got an exact score (PV node with improvement), flag is EXACT, otherwise ALPHA */
+    int tt_flag;
     if (pv_node && best_move != MOVE_NONE && best_score > alpha - (beta - alpha)) {
         tt_flag = TT_EXACT;
     } else {
         tt_flag = TT_ALPHA;
     }
-    tt_store(si->tt, b->hash, best_score, static_eval, best_move, depth, tt_flag, b->ply);
+    if (skip_move == MOVE_NONE) {
+        tt_store(si->tt, b->hash, best_score, static_eval, best_move, depth, tt_flag, b->ply);
+    }
 
     return best_score;
 }
@@ -351,7 +427,7 @@ void search_position(SearchInfo *si) {
         /* Aspiration window loop with widening */
         int delta = ASPIRATION_WINDOW;
         while (true) {
-            score = search(si, alpha, beta, depth, true);
+            score = search(si, alpha, beta, depth, true, MOVE_NONE);
 
             if (si->stopped) break;
 

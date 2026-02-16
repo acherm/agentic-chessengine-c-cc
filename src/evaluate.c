@@ -235,8 +235,17 @@ int evaluate(const Board *b) {
                 /* Passed pawn bonus by rank */
                 static const int passed_bonus_mg[8] = {0, 5, 10, 20, 35, 60, 100, 0};
                 static const int passed_bonus_eg[8] = {0, 10, 20, 40, 70, 120, 200, 0};
-                mg[color] += passed_bonus_mg[r];
-                eg[color] += passed_bonus_eg[r];
+                int pp_mg = passed_bonus_mg[r];
+                int pp_eg = passed_bonus_eg[r];
+
+                /* Protected passed pawn: +50% bonus if supported by own pawn */
+                if (PawnAttacks[color ^ 1][sq] & own_pawns) {
+                    pp_mg += pp_mg / 2;
+                    pp_eg += pp_eg / 2;
+                }
+
+                mg[color] += pp_mg;
+                eg[color] += pp_eg;
             }
         }
     }
@@ -280,18 +289,48 @@ int evaluate(const Board *b) {
         }
     }
 
-    /* Mobility */
+    /* Mobility + piece placement */
     for (int color = 0; color < 2; color++) {
         Bitboard occ = b->occupied;
         Bitboard friendly = b->colors[color];
+        Bitboard own_pawns = b->pieces[make_piece(color, PAWN)];
+        Bitboard enemy_pawns = b->pieces[make_piece(color ^ 1, PAWN)];
 
-        /* Knight mobility */
+        /* Knight mobility + outposts */
         Bitboard knights = b->pieces[make_piece(color, KNIGHT)];
         while (knights) {
             int sq = pop_lsb(&knights);
             int mob = popcount(KnightAttacks[sq] & ~friendly);
             mg[color] += (mob - 4) * 4;
             eg[color] += (mob - 4) * 4;
+
+            /* Knight outpost: on ranks 4-6 (relative), supported by own pawn,
+               can't be attacked by enemy pawns */
+            int rel_rank = color == WHITE ? rank_of(sq) : 7 - rank_of(sq);
+            if (rel_rank >= 3 && rel_rank <= 5) {
+                /* Supported by own pawn? */
+                if (PawnAttacks[color ^ 1][sq] & own_pawns) {
+                    /* Can enemy pawns attack this square? */
+                    int f = file_of(sq);
+                    Bitboard adjacent_files = 0;
+                    if (f > 0) adjacent_files |= FileBB[f - 1];
+                    if (f < 7) adjacent_files |= FileBB[f + 1];
+                    Bitboard front_span;
+                    if (color == WHITE) {
+                        front_span = BB_EMPTY;
+                        for (int rr = rank_of(sq); rr <= 7; rr++)
+                            front_span |= RankBB[rr];
+                    } else {
+                        front_span = BB_EMPTY;
+                        for (int rr = rank_of(sq); rr >= 0; rr--)
+                            front_span |= RankBB[rr];
+                    }
+                    if (!(adjacent_files & front_span & enemy_pawns)) {
+                        mg[color] += 25;
+                        eg[color] += 15;
+                    }
+                }
+            }
         }
 
         /* Bishop mobility */
@@ -303,13 +342,32 @@ int evaluate(const Board *b) {
             eg[color] += (mob - 7) * 3;
         }
 
-        /* Rook mobility */
+        /* Rook mobility + open files + 7th rank */
         Bitboard rooks = b->pieces[make_piece(color, ROOK)];
         while (rooks) {
             int sq = pop_lsb(&rooks);
             int mob = popcount(rook_attacks(sq, occ) & ~friendly);
             mg[color] += (mob - 7) * 2;
             eg[color] += (mob - 7) * 3;
+
+            int f = file_of(sq);
+            /* Rook on open file (no pawns of either side) */
+            if (!(FileBB[f] & own_pawns) && !(FileBB[f] & enemy_pawns)) {
+                mg[color] += 25;
+                eg[color] += 15;
+            }
+            /* Rook on semi-open file (no own pawns, enemy pawn present) */
+            else if (!(FileBB[f] & own_pawns)) {
+                mg[color] += 12;
+                eg[color] += 8;
+            }
+
+            /* Rook on 7th rank (relative) */
+            int rel_rank = color == WHITE ? rank_of(sq) : 7 - rank_of(sq);
+            if (rel_rank == 6) {
+                mg[color] += 20;
+                eg[color] += 30;
+            }
         }
 
         /* Queen mobility */
@@ -319,6 +377,68 @@ int evaluate(const Board *b) {
             int mob = popcount(queen_attacks(sq, occ) & ~friendly);
             mg[color] += (mob - 14) * 1;
             eg[color] += (mob - 14) * 2;
+        }
+    }
+
+    /* King safety - attack units */
+    for (int color = 0; color < 2; color++) {
+        int enemy = color ^ 1;
+        int king_sq = lsb(b->pieces[make_piece(color, KING)]);
+        Bitboard king_zone = KingAttacks[king_sq] | square_bb(king_sq);
+        Bitboard occ = b->occupied;
+
+        int attack_units = 0;
+        int num_attackers = 0;
+
+        /* Enemy knights attacking king zone */
+        Bitboard knights = b->pieces[make_piece(enemy, KNIGHT)];
+        while (knights) {
+            int sq = pop_lsb(&knights);
+            if (KnightAttacks[sq] & king_zone) {
+                attack_units += 2;
+                num_attackers++;
+            }
+        }
+
+        /* Enemy bishops attacking king zone */
+        Bitboard bishops = b->pieces[make_piece(enemy, BISHOP)];
+        while (bishops) {
+            int sq = pop_lsb(&bishops);
+            if (bishop_attacks(sq, occ) & king_zone) {
+                attack_units += 2;
+                num_attackers++;
+            }
+        }
+
+        /* Enemy rooks attacking king zone */
+        Bitboard rooks = b->pieces[make_piece(enemy, ROOK)];
+        while (rooks) {
+            int sq = pop_lsb(&rooks);
+            if (rook_attacks(sq, occ) & king_zone) {
+                attack_units += 3;
+                num_attackers++;
+            }
+        }
+
+        /* Enemy queens attacking king zone */
+        Bitboard queens = b->pieces[make_piece(enemy, QUEEN)];
+        while (queens) {
+            int sq = pop_lsb(&queens);
+            if (queen_attacks(sq, occ) & king_zone) {
+                attack_units += 5;
+                num_attackers++;
+            }
+        }
+
+        /* Apply quadratic penalty when 2+ attackers */
+        if (num_attackers >= 2) {
+            /* Quadratic penalty table (indexed by attack units, capped at 20) */
+            static const int safety_table[21] = {
+                0, 0, 1, 2, 4, 7, 11, 16, 22, 29,
+                37, 46, 56, 67, 79, 92, 106, 121, 137, 154, 172
+            };
+            int idx = attack_units < 20 ? attack_units : 20;
+            mg[color] -= safety_table[idx];
         }
     }
 

@@ -12,7 +12,8 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/tt.c \
        $(SRC_DIR)/movorder.c \
        $(SRC_DIR)/timeman.c \
-       $(SRC_DIR)/uci.c
+       $(SRC_DIR)/uci.c \
+       $(SRC_DIR)/see.c
 
 OBJS = $(SRCS:.c=.o)
 TARGET = purec
