@@ -72,10 +72,11 @@ static int qsearch(SearchInfo *si, int alpha, int beta) {
     if (si->stopped) return 0;
 
     if (b->ply > si->sel_depth) si->sel_depth = b->ply;
-    if (b->ply >= MAX_PLY) return evaluate(b);
 
-    /* Init PV length for this ply */
+    /* Init PV length for this ply (must be before any early return) */
     si->pv_length[b->ply] = b->ply;
+
+    if (b->ply >= MAX_PLY) return evaluate(b);
 
     /* Stand pat */
     int stand_pat = evaluate(b);
@@ -154,13 +155,14 @@ static int search(SearchInfo *si, int alpha, int beta, int depth, bool do_null) 
     if (si->stopped) return 0;
 
     if (b->ply > si->sel_depth) si->sel_depth = b->ply;
+
+    /* Init PV (must be before any early return so parent never copies stale data) */
+    si->pv_length[b->ply] = b->ply;
+
     if (b->ply >= MAX_PLY) return evaluate(b);
 
     /* Draw detection */
     if (!root && is_draw(b)) return 0;
-
-    /* Init PV */
-    si->pv_length[b->ply] = b->ply;
 
     /* TT probe */
     bool tt_hit = false;
