@@ -1,3 +1,11 @@
 purec
 *.o
 *.dSYM/
+
+# --- agentic-chessengine ignore (auto-added) ---
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
